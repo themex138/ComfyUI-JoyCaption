@@ -15,6 +15,8 @@ The Advanced GGUF node already provides its own custom prompt field.
 Both GGUF nodes default to **Q2_K** and **Clear After Run**. Before GPU loading,
 the loader releases ComfyUI-managed models; its evaluation batch size is 512.
 Keep **Clear After Run** selected when sharing limited VRAM with an image model.
+Importing the GGUF nodes preserves ComfyUI's cuDNN benchmark, TF32 and CUDA
+allocator settings instead of changing them for unrelated workflows.
 
 Install this fork with:
 

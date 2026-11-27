@@ -59,15 +59,6 @@ def suppress_output(func):
 os.environ['TRANSFORMERS_VERBOSITY'] = 'error'
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 
-if torch.cuda.is_available():
-    torch.backends.cudnn.benchmark = True
-    if hasattr(torch.backends, 'cuda'):
-        if hasattr(torch.backends.cuda, 'matmul'):
-            torch.backends.cuda.matmul.allow_tf32 = True
-        if hasattr(torch.backends.cuda, 'allow_tf32'):
-            torch.backends.cuda.allow_tf32 = True
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
-
 with open(Path(__file__).parent / "jc_data.json", "r", encoding="utf-8") as f:
     config = json.load(f)
     CAPTION_TYPE_MAP = config["caption_type_map"]

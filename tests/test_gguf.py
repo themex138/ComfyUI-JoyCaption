@@ -43,6 +43,35 @@ def load_node_logic():
 
 
 class GGUFTests(unittest.TestCase):
+    def test_import_preserves_torch_backend_and_allocator_settings(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        # Run module-level torch/env configuration without imports or model setup.
+        tree.body = [node for node in tree.body
+                     if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr, ast.If))
+                     and any(isinstance(child, ast.Name) and child.id in ("torch", "os")
+                             for child in ast.walk(node))]
+        for flag in (False, True):
+            for allocator in ({}, {"PYTORCH_CUDA_ALLOC_CONF": "USER_SETTING_SENTINEL"}):
+                with self.subTest(flag=flag, allocator_set=bool(allocator)):
+                    backends = types.SimpleNamespace(
+                        cudnn=types.SimpleNamespace(benchmark=flag),
+                        cuda=types.SimpleNamespace(
+                            matmul=types.SimpleNamespace(allow_tf32=flag), allow_tf32=flag),
+                    )
+                    environment = dict(allocator)
+                    exec(compile(tree, str(SOURCE), "exec"), {
+                        "torch": types.SimpleNamespace(
+                            cuda=types.SimpleNamespace(is_available=lambda: True), backends=backends),
+                        "os": types.SimpleNamespace(environ=environment),
+                    })
+                    self.assertEqual(backends.cudnn.benchmark, flag)
+                    self.assertEqual(backends.cuda.matmul.allow_tf32, flag)
+                    self.assertEqual(backends.cuda.allow_tf32, flag)
+                    self.assertEqual(
+                        {key: value for key, value in environment.items() if key.startswith("PYTORCH_")},
+                        allocator,
+                    )
+
     def setUp(self):
         self.logic = load_node_logic()
         self.node_class = self.logic["JC_GGUF"]
