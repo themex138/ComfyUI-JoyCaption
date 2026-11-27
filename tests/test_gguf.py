@@ -17,7 +17,7 @@ def load_node_logic():
     # Exercise the real node methods without importing ComfyUI or loading models.
     names = {
         "JoyCaptionChatHandler", "ModelLoadError", "suppress_output",
-        "build_prompt", "JC_GGUF_Models", "JC_GGUF",
+        "build_prompt", "JC_GGUF_Models", "JC_GGUF", "JC_GGUF_adv",
     }
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if getattr(node, "name", None) in names]
@@ -77,6 +77,8 @@ class GGUFTests(unittest.TestCase):
         self.node_class = self.logic["JC_GGUF"]
         self.model_class = self.logic["JC_GGUF_Models"]
         self.predictor = Mock()
+        self.predictor.model = object()
+        self.predictor.close.side_effect = lambda: setattr(self.predictor, "model", None)
         self.predictor.generate.return_value = "CAPTION_SENTINEL"
         self.logic["JC_GGUF_Models"] = Mock(return_value=self.predictor)
 
@@ -90,7 +92,135 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(result, ("CAPTION_SENTINEL",))
         self.assertIsNone(node.predictor)
         self.logic["torch"].cuda.empty_cache.assert_called_once()
+        self.predictor.close.assert_called_once()
+        self.logic["gc"].collect.assert_called_once()
         return self.predictor.generate.call_args.kwargs["prompt"]
+
+    def call_node(self, node, memory_management="Clear After Run", **overrides):
+        arguments = dict(
+            image=[Mock()], model="JoyCaption Beta One (Q2_K)", processing_mode="GPU",
+            prompt_style="Descriptive", caption_length="short", memory_management=memory_management,
+        )
+        if isinstance(node, self.logic["JC_GGUF_adv"]):
+            arguments.update(max_new_tokens=64, temperature=0.6, top_p=0.9, top_k=0, custom_prompt="")
+        arguments.update(overrides)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return node.generate(**arguments)
+
+    def test_both_nodes_raise_loading_failures(self):
+        self.logic["JC_GGUF_Models"].side_effect = RuntimeError("LOAD_FAILURE_SENTINEL")
+        for name in ("JC_GGUF", "JC_GGUF_adv"):
+            with self.subTest(node=name), self.assertRaisesRegex(RuntimeError, "LOAD_FAILURE_SENTINEL"):
+                self.call_node(self.logic[name]())
+
+    def test_both_nodes_release_model_when_generation_fails(self):
+        self.predictor.generate.side_effect = RuntimeError("GENERATION_FAILURE_SENTINEL")
+        for name in ("JC_GGUF", "JC_GGUF_adv"):
+            with self.subTest(node=name):
+                self.predictor.model = object()
+                self.predictor.close.reset_mock()
+                node = self.logic[name]()
+                with self.assertRaisesRegex(RuntimeError, "GENERATION_FAILURE_SENTINEL"):
+                    self.call_node(node)
+                self.assertIsNone(node.predictor)
+                self.predictor.close.assert_called_once()
+
+    def test_global_to_clear_reuses_then_closes_model_in_both_nodes(self):
+        for name in ("JC_GGUF", "JC_GGUF_adv"):
+            with self.subTest(node=name):
+                self.setUp()
+                node = self.logic[name]()
+                self.call_node(node, "Global Cache")
+                self.assertEqual(len(self.logic["_MODEL_CACHE"]), 1)
+                self.predictor.close.assert_not_called()
+                self.call_node(node)
+                self.logic["JC_GGUF_Models"].assert_called_once()
+                self.predictor.close.assert_called_once()
+                self.logic["gc"].collect.assert_called_once()
+                self.assertEqual(self.logic["_MODEL_CACHE"], {})
+                self.assertIsNone(node.predictor)
+
+    def test_other_node_can_clear_shared_model_and_original_node_reloads(self):
+        cached_node = self.node_class()
+        self.call_node(cached_node, "Global Cache")
+        self.call_node(self.logic["JC_GGUF_adv"]())
+        self.predictor.close.assert_called_once()
+        self.assertIsNone(self.predictor.model)
+        self.assertEqual(self.logic["_MODEL_CACHE"], {})
+        replacement = Mock(model=object())
+        replacement.generate.return_value = "CAPTION_SENTINEL"
+        self.logic["JC_GGUF_Models"].return_value = replacement
+        self.call_node(cached_node, "Global Cache")
+        self.assertEqual(self.logic["JC_GGUF_Models"].call_count, 2)
+        self.assertIs(cached_node.predictor, replacement)
+
+    def test_keep_and_global_share_existing_model_without_extra_loads(self):
+        node = self.node_class()
+        for memory in ("Keep in Memory", "Keep in Memory", "Global Cache", "Keep in Memory"):
+            self.call_node(node, memory)
+        self.logic["JC_GGUF_Models"].assert_called_once()
+        self.predictor.close.assert_not_called()
+        self.logic["gc"].collect.assert_not_called()
+        self.call_node(node)
+        self.predictor.close.assert_called_once()
+
+    def test_switching_model_releases_previous_cache_before_loading(self):
+        self.logic["GGUF_MODELS"]["Alternate"] = {"name": "ALTERNATE_MODEL_SENTINEL"}
+        node = self.node_class()
+        self.call_node(node, "Global Cache")
+        replacement = Mock(model=object())
+        replacement.generate.return_value = "CAPTION_SENTINEL"
+
+        def load_replacement(*args):
+            self.assertIsNone(self.predictor.model)
+            self.assertEqual(self.logic["_MODEL_CACHE"], {})
+            return replacement
+
+        self.logic["JC_GGUF_Models"].side_effect = load_replacement
+        self.call_node(node, "Global Cache", model="Alternate")
+        self.predictor.close.assert_called_once()
+        self.assertIs(node.predictor, replacement)
+
+    def test_both_nodes_release_model_when_preprocessing_fails(self):
+        self.logic["ToPILImage"] = Mock(side_effect=RuntimeError("MEDIA_FAILURE_SENTINEL"))
+        for name in ("JC_GGUF", "JC_GGUF_adv"):
+            with self.subTest(node=name):
+                self.predictor.model = object()
+                self.predictor.close.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "MEDIA_FAILURE_SENTINEL"):
+                    self.call_node(self.logic[name]())
+                self.predictor.close.assert_called_once()
+
+    def test_model_wrapper_close_is_idempotent(self):
+        predictor = self.model_class.__new__(self.model_class)
+        native = Mock()
+        predictor.model = native
+        predictor.close()
+        predictor.close()
+        native.close.assert_called_once()
+        self.assertIsNone(predictor.model)
+
+    def test_completion_error_propagates_instead_of_becoming_caption_text(self):
+        predictor = self.model_class.__new__(self.model_class)
+        predictor._create_completion = Mock(side_effect=RuntimeError("COMPLETION_FAILURE_SENTINEL"))
+        media = Mock(mode="RGB")
+        media.resize.return_value = media
+        with self.assertRaisesRegex(RuntimeError, "COMPLETION_FAILURE_SENTINEL"):
+            predictor.generate(media, "SYSTEM_SENTINEL", "REQUEST_SENTINEL", 64, 0.6, 0.9, 0)
+
+    def test_successful_clear_collects_once_after_native_close(self):
+        predictor = self.model_class.__new__(self.model_class)
+        predictor.model = Mock()
+        native = predictor.model
+        predictor._create_completion = Mock(return_value={"choices": [{"message": {"content": "CAPTION_SENTINEL"}}]})
+        media = Mock(mode="RGB")
+        media.resize.return_value = media
+        self.logic["ToPILImage"] = lambda: lambda tensor: media
+        self.logic["JC_GGUF_Models"].return_value = predictor
+        self.logic["gc"].collect.side_effect = lambda: self.assertIsNone(predictor.model)
+        self.call_node(self.node_class())
+        native.close.assert_called_once()
+        self.logic["gc"].collect.assert_called_once()
 
     def test_custom_prompt_is_optional_for_old_workflows(self):
         inputs = self.node_class.INPUT_TYPES()

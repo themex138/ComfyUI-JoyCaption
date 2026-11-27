@@ -18,6 +18,17 @@ Keep **Clear After Run** selected when sharing limited VRAM with an image model.
 Importing the GGUF nodes preserves ComfyUI's cuDNN benchmark, TF32 and CUDA
 allocator settings instead of changing them for unrelated workflows.
 
+Switching a node from **Global Cache** to **Clear After Run** reuses its cached
+model for that request, then closes it and removes the cache entry. Other nodes
+that held the closed model reload it when needed. Switching models releases the
+node's previous model before loading its replacement.
+This eviction applies to that model; different models retained by other
+**Global Cache** nodes stay cached. Use **Clear After Run** on all caption nodes
+when only one model fits in VRAM.
+GGUF loading and generation errors stop the workflow instead of becoming caption
+text. In **Clear After Run**, cleanup also runs on errors and collects Python
+garbage once, after closing the native model and vision context.
+
 Install this fork with:
 
 ```bash

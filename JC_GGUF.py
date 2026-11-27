@@ -162,58 +162,57 @@ class JC_GGUF_Models:
             numa=True
         )
     
+    def close(self):
+        if self.model is not None:
+            self.model.close()
+            self.model = None
+
     def generate(self, image: Image.Image, system: str, prompt: str, max_new_tokens: int, temperature: float, top_p: float, top_k: int) -> str:
-        try:
-            if image.mode != 'RGB':
-                image = image.convert('RGB')
-            
-            image = image.resize(GGUF_SETTINGS["default_image_size"], Image.Resampling.BILINEAR)
-            
-            import io
-            import base64
+        if image.mode != 'RGB':
+            image = image.convert('RGB')
 
-            img_buffer = io.BytesIO()
-            image.save(img_buffer, format='PNG')
-            img_buffer.seek(0)
+        image = image.resize(GGUF_SETTINGS["default_image_size"], Image.Resampling.BILINEAR)
 
-            img_base64 = base64.b64encode(img_buffer.read()).decode('utf-8')
-            data_uri = f"data:image/png;base64,{img_base64}"
+        import io
+        import base64
 
-            messages = [
-                {"role": "system", "content": system.strip()},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt.strip()},
-                        {"type": "image_url", "image_url": {"url": data_uri}}
-                    ]
-                }
-            ]
+        img_buffer = io.BytesIO()
+        image.save(img_buffer, format='PNG')
+        img_buffer.seek(0)
 
-            completion_params = {
-                "messages": messages,
-                "max_tokens": max_new_tokens,
-                "temperature": temperature,
-                "top_p": top_p,
-                "stop": ["<|eot_id|>", "<|end_of_text|>", "<|start_header_id|>"],
-                "stream": False,
-                "repeat_penalty": 1.1,
-                "mirostat_mode": 0
+        img_base64 = base64.b64encode(img_buffer.read()).decode('utf-8')
+        data_uri = f"data:image/png;base64,{img_base64}"
+
+        messages = [
+            {"role": "system", "content": system.strip()},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt.strip()},
+                    {"type": "image_url", "image_url": {"url": data_uri}}
+                ]
             }
+        ]
 
-            if top_k > 0:
-                completion_params["top_k"] = top_k
+        completion_params = {
+            "messages": messages,
+            "max_tokens": max_new_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "stop": ["<|eot_id|>", "<|end_of_text|>", "<|start_header_id|>"],
+            "stream": False,
+            "repeat_penalty": 1.1,
+            "mirostat_mode": 0
+        }
 
-            response = self._create_completion(completion_params)
-            
-            del messages
-            
-            return response["choices"][0]["message"]["content"].strip()
-            
-        except Exception as e:
-            return f"Generation error: {str(e)}"
-        finally:
-            gc.collect()
+        if top_k > 0:
+            completion_params["top_k"] = top_k
+
+        response = self._create_completion(completion_params)
+
+        del messages
+
+        return response["choices"][0]["message"]["content"].strip()
     
     @suppress_output
     def _create_completion(self, completion_params):
@@ -248,34 +247,52 @@ class JC_GGUF:
         self.predictor = None
         self.current_processing_mode = None
         self.current_model = None
+
+    def _load_predictor(self, model, processing_mode, memory_management):
+        cache_key = f"{model}_{processing_mode}"
+        if memory_management == "Global Cache":
+            cached = _MODEL_CACHE.get(cache_key)
+        else:
+            cached = _MODEL_CACHE.pop(cache_key, None)
+        if cached is not None and cached.model is None:
+            cached = None
+
+        if self.predictor is not None and (
+            self.predictor.model is None
+            or self.current_processing_mode != processing_mode
+            or self.current_model != model
+            or (cached is not None and self.predictor is not cached)
+        ):
+            self._release_predictor()
+        if cached is not None:
+            self.predictor = cached
+        if self.predictor is None:
+            self.predictor = JC_GGUF_Models(GGUF_MODELS[model]["name"], processing_mode)
+        self.current_processing_mode = processing_mode
+        self.current_model = model
+        if memory_management == "Global Cache":
+            _MODEL_CACHE[cache_key] = self.predictor
+
+    def _release_predictor(self):
+        predictor = self.predictor
+        self.predictor = None
+        self.current_processing_mode = None
+        self.current_model = None
+        if predictor is None:
+            return
+        for key, value in list(_MODEL_CACHE.items()):
+            if value is predictor:
+                del _MODEL_CACHE[key]
+        try:
+            predictor.close()
+        finally:
+            torch.cuda.empty_cache()
+            gc.collect()
     
     def generate(self, image, model, processing_mode, prompt_style, caption_length, memory_management, extra_options=None, custom_prompt=""):
         try:
             print(f"JoyCaption GGUF: Processing image with {model} ({processing_mode} mode)")
-            cache_key = f"{model}_{processing_mode}"
-            
-            if memory_management == "Global Cache":
-                try:
-                    if cache_key in _MODEL_CACHE:
-                        self.predictor = _MODEL_CACHE[cache_key]
-                    else:
-                        model_name = GGUF_MODELS[model]["name"]
-                        self.predictor = JC_GGUF_Models(model_name, processing_mode)
-                        _MODEL_CACHE[cache_key] = self.predictor
-                except Exception as e:
-                    return (f"Error loading model: {e}",)
-            elif self.predictor is None or self.current_processing_mode != processing_mode or self.current_model != model:
-                if self.predictor is not None:
-                    del self.predictor
-                    self.predictor = None
-                    torch.cuda.empty_cache()
-                try:
-                    model_name = GGUF_MODELS[model]["name"]
-                    self.predictor = JC_GGUF_Models(model_name, processing_mode)
-                    self.current_processing_mode = processing_mode
-                    self.current_model = model
-                except Exception as e:
-                    return (f"Error loading model: {e}",)
+            self._load_predictor(model, processing_mode, memory_management)
 
             prompt_text = custom_prompt if custom_prompt.strip() else build_prompt(prompt_style, caption_length, extra_options[0] if extra_options else [], extra_options[1] if extra_options else "{NAME}")
 
@@ -293,22 +310,12 @@ class JC_GGUF:
                 )
             print("JoyCaption GGUF: Caption generation completed")
 
-            if memory_management == "Clear After Run":
-                del self.predictor
-                self.predictor = None
-                torch.cuda.empty_cache()
-                gc.collect()
-
             return (response,)
-        except Exception as e:
+        finally:
             if memory_management == "Clear After Run":
-                del self.predictor
-                self.predictor = None
-                torch.cuda.empty_cache()
-                gc.collect()
-            raise e
+                self._release_predictor()
 
-class JC_GGUF_adv:
+class JC_GGUF_adv(JC_GGUF):
     @classmethod
     def INPUT_TYPES(cls):
         model_list = list(GGUF_MODELS.keys())
@@ -336,37 +343,9 @@ class JC_GGUF_adv:
     FUNCTION = "generate"
     CATEGORY = "🧪AILab/📝JoyCaption"
 
-    def __init__(self):
-        self.predictor = None
-        self.current_processing_mode = None
-        self.current_model = None
-    
     def generate(self, image, model, processing_mode, prompt_style, caption_length, max_new_tokens, temperature, top_p, top_k, custom_prompt, memory_management, extra_options=None):
         try:
-            cache_key = f"{model}_{processing_mode}"
-            
-            if memory_management == "Global Cache":
-                try:
-                    if cache_key in _MODEL_CACHE:
-                        self.predictor = _MODEL_CACHE[cache_key]
-                    else:
-                        model_name = GGUF_MODELS[model]["name"]
-                        self.predictor = JC_GGUF_Models(model_name, processing_mode)
-                        _MODEL_CACHE[cache_key] = self.predictor
-                except Exception as e:
-                    return ("", f"Error loading model: {e}")
-            elif self.predictor is None or self.current_processing_mode != processing_mode or self.current_model != model:
-                if self.predictor is not None:
-                    del self.predictor
-                    self.predictor = None
-                    torch.cuda.empty_cache()
-                try:
-                    model_name = GGUF_MODELS[model]["name"]
-                    self.predictor = JC_GGUF_Models(model_name, processing_mode)
-                    self.current_processing_mode = processing_mode
-                    self.current_model = model
-                except Exception as e:
-                    return ("", f"Error loading model: {e}")
+            self._load_predictor(model, processing_mode, memory_management)
 
             prompt = custom_prompt if custom_prompt.strip() else build_prompt(prompt_style, caption_length, extra_options[0] if extra_options else [], extra_options[1] if extra_options else "{NAME}")
             system_prompt = MODEL_SETTINGS["default_system_prompt"]
@@ -382,20 +361,10 @@ class JC_GGUF_adv:
                 top_k=top_k,
             )
 
-            if memory_management == "Clear After Run":
-                del self.predictor
-                self.predictor = None
-                torch.cuda.empty_cache()
-                gc.collect()
-
             return (prompt, response)
-        except Exception as e:
+        finally:
             if memory_management == "Clear After Run":
-                del self.predictor
-                self.predictor = None
-                torch.cuda.empty_cache()
-                gc.collect()
-            return ("", f"Error: {str(e)}")
+                self._release_predictor()
 
 NODE_CLASS_MAPPINGS = {
     "JC_GGUF": JC_GGUF,
