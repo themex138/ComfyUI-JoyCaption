@@ -1,5 +1,6 @@
 import torch
 import folder_paths
+import comfy.model_management
 from pathlib import Path
 from PIL import Image
 from torchvision.transforms import ToPILImage
@@ -12,6 +13,30 @@ import sys
 import gc
 import os
 from huggingface_hub import hf_hub_download
+
+class JoyCaptionChatHandler(Llava15ChatHandler):
+    DEFAULT_SYSTEM_MESSAGE = None
+    # mtmd adds BOS; JoyCaption uses Llama 3 headers rather than Vicuna roles.
+    CHAT_FORMAT = (
+        "{% for message in messages %}"
+        "<|start_header_id|>{{ message.role }}<|end_header_id|>\n\n"
+        "{% if message.content is string %}"
+        "{{ message.content }}"
+        "{% else %}"
+        "{% for content in message.content if content.type == 'image_url' %}"
+        "{% if content.image_url is string %}{{ content.image_url }}"
+        "{% else %}{{ content.image_url.url }}{% endif %}"
+        "{% endfor %}"
+        "{% for content in message.content if content.type == 'text' %}"
+        "{{ content.text }}"
+        "{% endfor %}"
+        "{% endif %}"
+        "<|eot_id|>"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}"
+        "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        "{% endif %}"
+    )
 
 class ModelLoadError(Exception):
     pass
@@ -114,7 +139,7 @@ class JC_GGUF_Models:
                 )).resolve()
             
             n_ctx = MODEL_SETTINGS["context_window"]
-            n_batch = 2048
+            n_batch = 512
             n_threads = max(4, MODEL_SETTINGS["cpu_threads"])
             if processing_mode == "Auto":
                 n_gpu_layers = -1 if torch.cuda.is_available() else 0
@@ -123,6 +148,9 @@ class JC_GGUF_Models:
             else:  # CPU
                 n_gpu_layers = 0
             
+            if n_gpu_layers != 0:
+                comfy.model_management.unload_all_models()
+                comfy.model_management.soft_empty_cache()
             self.model = self._initialize_model(local_path, mmproj_path, n_ctx, n_batch, n_threads, n_gpu_layers)
             
         except Exception as e:
@@ -138,7 +166,7 @@ class JC_GGUF_Models:
             n_threads=n_threads,
             n_gpu_layers=n_gpu_layers,
             verbose=False,
-            chat_handler=Llava15ChatHandler(clip_model_path=str(mmproj_path)),
+            chat_handler=JoyCaptionChatHandler(clip_model_path=str(mmproj_path), verbose=False),
             offload_kqv=True,
             numa=True
         )
@@ -176,7 +204,7 @@ class JC_GGUF_Models:
                 "max_tokens": max_new_tokens,
                 "temperature": temperature,
                 "top_p": top_p,
-                "stop": ["</s>", "User:", "Assistant:"],
+                "stop": ["<|eot_id|>", "<|end_of_text|>", "<|start_header_id|>"],
                 "stream": False,
                 "repeat_penalty": 1.1,
                 "mirostat_mode": 0
@@ -208,14 +236,15 @@ class JC_GGUF:
         return {
             "required": {
                 "image": ("IMAGE",),
-                "model": (model_list, {"default": model_list[0], "tooltip": "Select the GGUF model to use for caption generation"}),
+                "model": (model_list, {"default": "JoyCaption Beta One (Q2_K)", "tooltip": "Select the GGUF model to use for caption generation"}),
                 "processing_mode": (["Auto", "GPU", "CPU"], {"default": "Auto", "tooltip": "Auto: Automatically detect best mode\nGPU: Faster but requires more VRAM\nCPU: Slower but saves VRAM"}),
                 "prompt_style": (list(CAPTION_TYPE_MAP.keys()), {"default": "Descriptive", "tooltip": "Select the style of caption you want to generate"}),
                 "caption_length": (CAPTION_LENGTH_CHOICES, {"default": "any", "tooltip": "Control the length of the generated caption"}),
-                "memory_management": (["Keep in Memory", "Clear After Run", "Global Cache"], {"default": "Keep in Memory", "tooltip": "Choose how to manage model memory. 'Keep in Memory' for faster processing, 'Clear After Run' for limited VRAM, 'Global Cache' for fastest processing if you have enough VRAM"}),
+                "memory_management": (["Keep in Memory", "Clear After Run", "Global Cache"], {"default": "Clear After Run", "tooltip": "Choose how to manage model memory. 'Keep in Memory' for faster processing, 'Clear After Run' for limited VRAM, 'Global Cache' for fastest processing if you have enough VRAM"}),
             },
             "optional": {
                 "extra_options": ("JOYCAPTION_EXTRA_OPTIONS", {"tooltip": "Additional options to customize the caption generation"}),
+                "custom_prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Overrides the selected caption style and extra options. Leave empty to use them."}),
             }
         }
 
@@ -229,7 +258,7 @@ class JC_GGUF:
         self.current_processing_mode = None
         self.current_model = None
     
-    def generate(self, image, model, processing_mode, prompt_style, caption_length, memory_management, extra_options=None):
+    def generate(self, image, model, processing_mode, prompt_style, caption_length, memory_management, extra_options=None, custom_prompt=""):
         try:
             print(f"JoyCaption GGUF: Processing image with {model} ({processing_mode} mode)")
             cache_key = f"{model}_{processing_mode}"
@@ -257,7 +286,7 @@ class JC_GGUF:
                 except Exception as e:
                     return (f"Error loading model: {e}",)
 
-            prompt_text = build_prompt(prompt_style, caption_length, extra_options[0] if extra_options else [], extra_options[1] if extra_options else "{NAME}")
+            prompt_text = custom_prompt if custom_prompt.strip() else build_prompt(prompt_style, caption_length, extra_options[0] if extra_options else [], extra_options[1] if extra_options else "{NAME}")
 
             print("JoyCaption GGUF: Generating caption...")
             with torch.inference_mode():
@@ -295,7 +324,7 @@ class JC_GGUF_adv:
         return {
             "required": {
                 "image": ("IMAGE",),
-                "model": (model_list, {"default": model_list[0], "tooltip": "Select the GGUF model to use for caption generation"}),
+                "model": (model_list, {"default": "JoyCaption Beta One (Q2_K)", "tooltip": "Select the GGUF model to use for caption generation"}),
                 "processing_mode": (["Auto", "GPU", "CPU"], {"default": "Auto", "tooltip": "Auto: Automatically detect best mode\nGPU: Faster but requires more VRAM\nCPU: Slower but saves VRAM"}),
                 "prompt_style": (list(CAPTION_TYPE_MAP.keys()), {"default": "Descriptive", "tooltip": "Select the style of caption you want to generate"}),
                 "caption_length": (CAPTION_LENGTH_CHOICES, {"default": "any", "tooltip": "Control the length of the generated caption"}),
@@ -304,7 +333,7 @@ class JC_GGUF_adv:
                 "top_p": ("FLOAT", {"default": MODEL_SETTINGS["default_top_p"], "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Control the diversity of the output. Higher values allow more diverse word choices"}),
                 "top_k": ("INT", {"default": MODEL_SETTINGS["default_top_k"], "min": 0, "max": 100, "tooltip": "Limit the number of possible next tokens. Lower values make the output more focused"}),
                 "custom_prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Custom prompt template. If empty, will use the selected prompt style"}),
-                "memory_management": (["Keep in Memory", "Clear After Run", "Global Cache"], {"default": "Keep in Memory", "tooltip": "Choose how to manage model memory. 'Keep in Memory' for faster processing, 'Clear After Run' for limited VRAM, 'Global Cache' for fastest processing if you have enough VRAM"}),
+                "memory_management": (["Keep in Memory", "Clear After Run", "Global Cache"], {"default": "Clear After Run", "tooltip": "Choose how to manage model memory. 'Keep in Memory' for faster processing, 'Clear After Run' for limited VRAM, 'Global Cache' for fastest processing if you have enough VRAM"}),
             },
             "optional": {
                 "extra_options": ("JOYCAPTION_EXTRA_OPTIONS", {"tooltip": "Additional options to customize the caption generation"}),

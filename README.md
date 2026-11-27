@@ -1,5 +1,39 @@
 # ComfyUI-JoyCaption
 
+## themex138 fork
+
+The GGUF nodes use JoyCaption's Llama 3 conversation headers and end-of-turn
+tokens, fixing outputs that continue with invented `USER` / `ASSISTANT` turns.
+The multimodal handler also runs without logging the input text or image data.
+
+**JoyCaption GGUF** now has an optional multiline **custom_prompt** field.
+A nonblank value replaces the caption style, length instruction and extra
+options for that request. Empty or whitespace-only values retain the existing
+style-based behavior. Existing workflows do not need this new input.
+The Advanced GGUF node already provides its own custom prompt field.
+
+Both GGUF nodes default to **Q2_K** and **Clear After Run**. Before GPU loading,
+the loader releases ComfyUI-managed models; its evaluation batch size is 512.
+Keep **Clear After Run** selected when sharing limited VRAM with an image model.
+
+Install this fork with:
+
+```bash
+git clone https://github.com/themex138/ComfyUI-JoyCaption.git
+```
+
+Restart ComfyUI after updating the nodes. Native `llama-cpp-python` binaries are
+separate from this repository: a Windows `0xc000001d` error requires a build
+compatible with the CPU's instruction set, even when using CUDA.
+
+Run the regression checks without model downloads or inference:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Upstream project
+
 Joy Caption is a ComfyUI custom node powered by the LLaVA model for efficient, stylized image captioning. Caption Tools nodes handle batch image processing and automatic separation of caption text.
 
 ![Joycaption_node](example_workflows/Joycaption_node.png)
